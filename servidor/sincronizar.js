@@ -76,6 +76,12 @@ async function carregarCarteiraRemota(env) {
   // accessType 'none' = capital + CAEPF: nao existe portal de boleto pra elas, o
   // Boleto Flow so manda lembrete recorrente pelo dia do vencimento. Tentar o portal
   // so gerava pendencia falsa ("precisa de senha") na aba Verificacoes.
+  const agenda = c => ({
+    entrouEm: c.enteredAt || null,
+    proximoVencimentoAberto: c.nextOpenDueDate || null,
+    abertoVistoEm: c.openLastSeenAt || null,
+  });
+
   const empresas = (dados.companies || []).filter(c => c.accessType !== 'none').map(c => ({
     dashboardId: c.id,
     codigo: c.companyCode,
@@ -83,6 +89,7 @@ async function carregarCarteiraRemota(env) {
     senha: c.password || undefined,
     slug: c.portalSlug || undefined,
     usuario: '',
+    ...agenda(c),
   }));
 
   const clientes = (dados.clients || []).map(c => ({
@@ -91,9 +98,45 @@ async function carregarCarteiraRemota(env) {
     carteirinha: c.cardNumber,
     slug: c.portalSlug || undefined,
     team: c.team || undefined,
+    ...agenda(c),
   }));
 
   return { empresas, clientes };
+}
+
+// Quem nao precisa ser visto hoje (regra combinada com o Otavio em 24/11/2026):
+// - Entrou ha menos de 10 dias: o 1o boleto vence no minimo 30 dias depois da entrada,
+//   entao nao tem o que achar ainda.
+// - Ja tem boleto em aberto que vence daqui a mais de 5 dias: so confere de 3 em 3 dias
+//   (o pagamento leva ~3 dias uteis pra compensar, olhar todo dia nao adianta).
+//   Perto do vencimento ou vencido volta a olhar todo dia, pra dar baixa logo e nao
+//   mandar lembrete pra quem ja pagou.
+// Sem os campos (painel antigo), verifica todo mundo como antes.
+const DIAS_CARENCIA_ENTRADA = 10;
+const HORAS_ENTRE_CHECAGENS_COM_BOLETO = 60; // rodada ~diaria: pula 2 dias, olha no 3o
+const DIAS_PERTO_DO_VENCIMENTO = 5;
+const DIA_MS = 24 * 60 * 60 * 1000;
+
+function motivoParaPular(alvo, agora = Date.now()) {
+  if (alvo.entrouEm) {
+    const entrada = Date.parse(alvo.entrouEm);
+    if (entrada && agora - entrada < DIAS_CARENCIA_ENTRADA * DIA_MS) return 'entrada_recente';
+  }
+  if (alvo.proximoVencimentoAberto && alvo.abertoVistoEm) {
+    const vencimento = Date.parse(`${alvo.proximoVencimentoAberto}T12:00:00-03:00`);
+    const vistoEm = Date.parse(alvo.abertoVistoEm);
+    const vencimentoLonge = vencimento - agora > DIAS_PERTO_DO_VENCIMENTO * DIA_MS;
+    const vistoRecente = agora - vistoEm < HORAS_ENTRE_CHECAGENS_COM_BOLETO * 60 * 60 * 1000;
+    if (vencimentoLonge && vistoRecente) return 'boleto_aberto_visto_recente';
+  }
+  return null;
+}
+
+// Divide a carteira em partes pra rodar em paralelo no GitHub (--parte=2/3). A ordem
+// vem do painel (por nome), entao a mesma empresa cai sempre na mesma parte.
+function filtrarParte(lista, parte, offset = 0) {
+  if (!parte) return lista;
+  return lista.filter((_, i) => (i + offset) % parte.total === parte.numero - 1);
 }
 
 function carregarCarteiraLocal() {
@@ -194,7 +237,7 @@ async function enviarRelatorio(env, relatorio, fatalError) {
       companiesChecked: relatorio.empresas.length,
       clientsChecked: relatorio.clientes.length,
       ok: todos.filter(r => r.ok).length,
-      newInvoices: todos.reduce((soma, r) => soma + (r.envio?.resultado?.newInvoices || 0), 0),
+      newInvoices: todos.reduce((soma, r) => soma + ((r.newInvoices ?? r.envio?.resultado?.newInvoices) || 0), 0),
     },
     items: todos.filter(r => !r.ok).map(r => ({
       targetType: r.targetType,
@@ -228,20 +271,49 @@ function registrar(lista, base, { erro, faturas, envio }) {
   }
 }
 
-async function sincronizarTudo(nomeArquivoEnv) {
+// Grava o relatorio parcial em disco depois de cada verificacao. Se o GitHub cortar a
+// parte no tempo limite, o job de finalizar ainda aproveita o que ja foi feito.
+function salvarParcial(arquivo, relatorio) {
+  if (!arquivo) return;
+  const enxuto = {
+    ...relatorio,
+    empresas: relatorio.empresas.map(({ faturas, envio, ...r }) => ({ ...r, newInvoices: envio?.resultado?.newInvoices || 0 })),
+    clientes: relatorio.clientes.map(({ faturas, envio, ...r }) => ({ ...r, newInvoices: envio?.resultado?.newInvoices || 0 })),
+  };
+  fs.writeFileSync(arquivo, JSON.stringify(enxuto));
+}
+
+async function sincronizarTudo(nomeArquivoEnv, opcoes = {}) {
+  const { parte = null, semFinal = false, arquivoRelatorio = null } = opcoes;
   const env = carregarEnv(nomeArquivoEnv);
-  const relatorio = { empresas: [], clientes: [], iniciadoEm: new Date().toISOString() };
+  const relatorio = { empresas: [], clientes: [], pulados: {}, iniciadoEm: new Date().toISOString() };
 
   let carteira;
   try {
     carteira = await carregarCarteira(env);
   } catch (e) {
     // Sem carteira nao da pra verificar ninguem — avisa o painel que a rodada falhou inteira.
-    relatorio.relatorioPainel = await enviarRelatorio(env, relatorio, e.message);
+    relatorio.erroCarteira = e.message;
+    salvarParcial(arquivoRelatorio, relatorio);
+    if (!semFinal) relatorio.relatorioPainel = await enviarRelatorio(env, relatorio, e.message);
     throw e;
   }
 
-  for (const empresa of carteira.empresas || []) {
+  const empresasDaParte = filtrarParte(carteira.empresas || [], parte);
+  const clientesDaParte = filtrarParte(carteira.clientes || [], parte, (carteira.empresas || []).length);
+  relatorio.carteiraTotal = empresasDaParte.length + clientesDaParte.length;
+  const pular = alvo => {
+    const motivo = motivoParaPular(alvo);
+    if (motivo) relatorio.pulados[motivo] = (relatorio.pulados[motivo] || 0) + 1;
+    return !!motivo;
+  };
+  const empresas = empresasDaParte.filter(e => !pular(e));
+  const clientes = clientesDaParte.filter(c => !pular(c));
+  console.log(`Carteira${parte ? ` (parte ${parte.numero}/${parte.total})` : ''}: ${empresas.length} empresas e ${clientes.length} clientes pra verificar hoje; pulados: ${JSON.stringify(relatorio.pulados)}`);
+  salvarParcial(arquivoRelatorio, relatorio);
+
+  for (const empresa of empresas) {
+    salvarParcial(arquivoRelatorio, relatorio);
     console.log(`[PJ] verificando ${empresa.codigo}...`);
     const base = { codigo: empresa.codigo, targetType: 'company', targetId: empresa.dashboardId };
     try {
@@ -265,7 +337,8 @@ async function sincronizarTudo(nomeArquivoEnv) {
     }
   }
 
-  for (const cliente of carteira.clientes || []) {
+  for (const cliente of clientes) {
+    salvarParcial(arquivoRelatorio, relatorio);
     console.log(`[PF] verificando ${cliente.cpf}...`);
     const base = { cpf: cliente.cpf, targetType: 'client', targetId: cliente.dashboardId };
     try {
@@ -289,6 +362,14 @@ async function sincronizarTudo(nomeArquivoEnv) {
     }
   }
 
+  relatorio.finalizadoEm = new Date().toISOString();
+  salvarParcial(arquivoRelatorio, relatorio);
+  // Rodada dividida em partes: lembretes e relatorio saem uma vez so, no finalizar.js.
+  if (semFinal) return relatorio;
+  return finalizarRodada(env, relatorio);
+}
+
+async function finalizarRodada(env, relatorio) {
   console.log('\nDisparando lembretes de pagamento...');
   relatorio.lembretes = await dispararLembretes(env);
   console.log('Lembretes:', JSON.stringify(relatorio.lembretes));
@@ -296,8 +377,6 @@ async function sincronizarTudo(nomeArquivoEnv) {
   console.log('\nEnviando relatorio da verificacao pro painel...');
   relatorio.relatorioPainel = await enviarRelatorio(env, relatorio);
   console.log('Relatorio:', JSON.stringify(relatorio.relatorioPainel));
-
-  relatorio.finalizadoEm = new Date().toISOString();
   return relatorio;
 }
 
@@ -305,14 +384,16 @@ async function sincronizarTudo(nomeArquivoEnv) {
 // nao sairam, painel sem relatorio, carteira vazia ou muita falha de uma vez.
 const LIMITE_FALHAS = 0.2;
 
-function problemasDaRodada(relatorio) {
+function problemasDaRodada(relatorio, { semFinal = false } = {}) {
   const problemas = [];
   const todos = [...relatorio.empresas, ...relatorio.clientes];
   const falhas = todos.filter(r => !r.ok).length;
-  if (todos.length === 0) problemas.push('a carteira veio vazia (nenhuma empresa ou cliente pra verificar)');
+  // Carteira com gente mas todo mundo pulado (ninguem pra ver hoje) nao e problema.
+  if (!relatorio.carteiraTotal) problemas.push('a carteira veio vazia (nenhuma empresa ou cliente pra verificar)');
   if (todos.length >= 10 && falhas / todos.length > LIMITE_FALHAS) {
     problemas.push(`${falhas} de ${todos.length} verificacoes falharam (acima de ${LIMITE_FALHAS * 100}%)`);
   }
+  if (semFinal) return problemas;
   if (!relatorio.lembretes?.enviado) {
     problemas.push(`os lembretes de pagamento nao foram disparados (${relatorio.lembretes?.http || relatorio.lembretes?.motivo || 'sem resposta'})`);
   }
@@ -329,12 +410,18 @@ function registrarMotivoNoActions(motivo) {
 }
 
 if (require.main === module) {
-  const nomeArquivoEnv = process.argv[2];
-  sincronizarTudo(nomeArquivoEnv)
+  // Uso: node servidor/sincronizar.js [.env.joao] [--parte=1/3 --sem-final --relatorio=arquivo.json]
+  const args = process.argv.slice(2);
+  const nomeArquivoEnv = args.find(a => !a.startsWith('--'));
+  const valor = nome => args.find(a => a.startsWith(`--${nome}=`))?.split('=')[1];
+  const [numero, total] = (valor('parte') || '').split('/').map(Number);
+  const parte = numero && total ? { numero, total } : null;
+  const semFinal = args.includes('--sem-final');
+  sincronizarTudo(nomeArquivoEnv, { parte, semFinal, arquivoRelatorio: valor('relatorio') })
     .then(relatorio => {
       console.log('\n--- Relatorio ---');
-      console.log(JSON.stringify(relatorio, null, 2));
-      const problemas = problemasDaRodada(relatorio);
+      console.log(JSON.stringify(relatorio, (k, v) => (k === 'pdfBuffer' ? undefined : v), 2));
+      const problemas = problemasDaRodada(relatorio, { semFinal });
       if (problemas.length) {
         console.error('\nRodada com problema:\n- ' + problemas.join('\n- '));
         registrarMotivoNoActions(problemas.join('; '));
@@ -348,4 +435,4 @@ if (require.main === module) {
     });
 }
 
-module.exports = { sincronizarTudo };
+module.exports = { sincronizarTudo, finalizarRodada, problemasDaRodada, registrarMotivoNoActions, carregarEnv, motivoParaPular };

@@ -44,14 +44,18 @@ jobs:
         id: sync
         run: node servidor/sincronizar.js
 
+  # Carteira do Joao dividida em 3 partes rodando ao mesmo tempo (cada uma num runner,
+  # com IP proprio). Lembretes e relatorio saem 1 vez so, no finalizar-joao.
   sync-joao:
-    name: Sincronizar (João / parceiro)
+    name: Sincronizar (João / parceiro) — parte ${{ matrix.parte }}/3
     runs-on: ubuntu-latest
-    timeout-minutes: 240
-    outputs:
-      motivo: ${{ steps.sync.outputs.motivo }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [1, 2, 3]
     concurrency:
-      group: sync-joao
+      group: sync-joao-${{ matrix.parte }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -75,13 +79,56 @@ jobs:
           EOF
 
       - name: Rodar sincronização
-        id: sync
-        run: node servidor/sincronizar.js .env.joao
+        run: node servidor/sincronizar.js .env.joao --parte=${{ matrix.parte }}/3 --sem-final --relatorio=relatorio-joao-${{ matrix.parte }}.json
+
+      # Sobe o relatorio mesmo se a parte falhar ou estourar o tempo (o arquivo e gravado
+      # a cada verificacao, entao o que ja foi feito nao se perde).
+      - name: Guardar relatório da parte
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relatorio-joao-${{ matrix.parte }}
+          path: relatorio-joao-${{ matrix.parte }}.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  finalizar-joao:
+    name: Fechar rodada do João (lembretes + relatório)
+    needs: sync-joao
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      motivo: ${{ steps.fim.outputs.motivo }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: relatorio-joao-*
+          merge-multiple: true
+          path: relatorios
+
+      - name: Configurar ambiente
+        run: |
+          cat <<EOF > .env.joao
+          PORTFOLIO_URL=https://venceracobrancas.lovable.app/api/public/portfolio
+          INGEST_URL=https://venceracobrancas.lovable.app/api/public/ingest-invoices
+          INGEST_TOKEN=${{ secrets.JOAO_INGEST_TOKEN }}
+          EOF
+
+      - name: Disparar lembretes e mandar relatório
+        id: fim
+        run: node servidor/finalizar.js .env.joao 3 relatorios/relatorio-joao-1.json relatorios/relatorio-joao-2.json relatorios/relatorio-joao-3.json
 
   # Se qualquer rodada falhar (erro, rodada estranha ou tempo limite), avisa por e-mail.
   avisar:
     name: Avisar por e-mail se deu problema
-    needs: [sync-otavio, sync-joao]
+    needs: [sync-otavio, finalizar-joao]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     steps:
@@ -89,9 +136,9 @@ jobs:
         env:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RES_OTAVIO: ${{ needs.sync-otavio.result }}
-          RES_JOAO: ${{ needs.sync-joao.result }}
+          RES_JOAO: ${{ needs.finalizar-joao.result }}
           MOTIVO_OTAVIO: ${{ needs.sync-otavio.outputs.motivo }}
-          MOTIVO_JOAO: ${{ needs.sync-joao.outputs.motivo }}
+          MOTIVO_JOAO: ${{ needs.finalizar-joao.outputs.motivo }}
           LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           linha() {

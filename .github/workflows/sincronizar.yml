@@ -107,6 +107,11 @@ jobs:
         with:
           node-version: '20'
 
+      # finalizar.js reaproveita funcoes do sincronizar.js, que carrega o Playwright
+      # (so a biblioteca; o navegador nao precisa). Sem isso o passo quebrava em 7s.
+      - name: Instalar dependências
+        run: npm ci
+
       - uses: actions/download-artifact@v4
         with:
           pattern: relatorio-joao-*

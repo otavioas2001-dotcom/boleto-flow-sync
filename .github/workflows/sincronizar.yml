@@ -44,6 +44,48 @@ jobs:
         id: sync
         run: node servidor/sincronizar.js
 
+
+  sync-livy:
+    name: Sincronizar (Livy Saúde)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      motivo: ${{ steps.sync.outputs.motivo }}
+    concurrency:
+      group: sync-livy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Instalar Chromium (Playwright)
+        run: npx playwright install --with-deps chromium
+
+      # Sem o secret LIVY_INGEST_TOKEN o job so avisa e sai, sem derrubar a rodada
+      - name: Conferir token
+        id: token
+        run: echo "tem=${{ secrets.LIVY_INGEST_TOKEN != '' }}" >> "$GITHUB_OUTPUT"
+
+      - name: Configurar ambiente
+        if: steps.token.outputs.tem == 'true'
+        run: |
+          cat <<EOF > .env
+          PORTFOLIO_URL=https://venceracobrancas.lovable.app/api/public/portfolio
+          INGEST_URL=https://venceracobrancas.lovable.app/api/public/ingest-invoices
+          INGEST_TOKEN=${{ secrets.LIVY_INGEST_TOKEN }}
+          EOF
+
+      - name: Rodar sincronização
+        if: steps.token.outputs.tem == 'true'
+        id: sync
+        run: node servidor/sincronizar.js
+
   # Carteira do Joao dividida em 3 partes rodando ao mesmo tempo (cada uma num runner,
   # com IP proprio). Lembretes e relatorio saem 1 vez so, no finalizar-joao.
   sync-joao:
@@ -133,7 +175,7 @@ jobs:
   # Se qualquer rodada falhar (erro, rodada estranha ou tempo limite), avisa por e-mail.
   avisar:
     name: Avisar por e-mail se deu problema
-    needs: [sync-otavio, finalizar-joao]
+    needs: [sync-otavio, finalizar-joao, sync-livy]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     steps:
@@ -142,6 +184,8 @@ jobs:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           RES_OTAVIO: ${{ needs.sync-otavio.result }}
           RES_JOAO: ${{ needs.finalizar-joao.result }}
+          RES_LIVY: ${{ needs.sync-livy.result }}
+          MOTIVO_LIVY: ${{ needs.sync-livy.outputs.motivo }}
           MOTIVO_OTAVIO: ${{ needs.sync-otavio.outputs.motivo }}
           MOTIVO_JOAO: ${{ needs.finalizar-joao.outputs.motivo }}
           LINK: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -153,7 +197,7 @@ jobs:
               *) echo "<li><b>$1:</b> falhou — ${3:-erro inesperado, ver o log}</li>" ;;
             esac
           }
-          HTML="<p>A verificação diária de boletos teve problema.</p><ul>$(linha 'Carteira Otávio' "$RES_OTAVIO" "$MOTIVO_OTAVIO")$(linha 'Carteira João' "$RES_JOAO" "$MOTIVO_JOAO")</ul><p><a href=\"$LINK\">Abrir o log da rodada</a></p>"
+          HTML="<p>A verificação diária de boletos teve problema.</p><ul>$(linha 'Carteira Otávio' "$RES_OTAVIO" "$MOTIVO_OTAVIO")$(linha 'Carteira João' "$RES_JOAO" "$MOTIVO_JOAO")$(linha 'Carteira Livy' "$RES_LIVY" "$MOTIVO_LIVY")</ul><p><a href=\"$LINK\">Abrir o log da rodada</a></p>"
           jq -n --arg html "$HTML" '{
             from: "Robô de boletos <alertas@mail.planohap.com.br>",
             to: ["otavioas2001@gmail.com", "jvaguetonila@outlook.com"],

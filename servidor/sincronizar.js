@@ -195,6 +195,11 @@ async function enviarParaIngest({ env, targetType, targetId, faturas }) {
 }
 
 async function dispararLembretes(env) {
+  // carteira nova: o robo ja verifica os boletos, mas os lembretes so comecam na data combinada (LEMBRETES_A_PARTIR=AAAA-MM-DD, horario de Brasilia)
+  const hoje = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);
+  if (env.LEMBRETES_A_PARTIR && hoje < env.LEMBRETES_A_PARTIR) {
+    return { enviado: false, motivo: `lembretes so a partir de ${env.LEMBRETES_A_PARTIR}` };
+  }
   if (!env.INGEST_URL || !env.INGEST_TOKEN) {
     return { enviado: false, motivo: 'INGEST_URL/INGEST_TOKEN nao configurados' };
   }

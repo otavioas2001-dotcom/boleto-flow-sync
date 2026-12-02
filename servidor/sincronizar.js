@@ -92,7 +92,10 @@ async function carregarCarteiraRemota(env) {
     ...agenda(c),
   }));
 
-  const clientes = (dados.clients || []).map(c => ({
+  // PF sem codigo do usuario (ex.: carteira da Livy, onde o cadastro so traz o CPF)
+  // tambem vem como 'none': o lembrete sai pelo dia do vencimento, o portal so diria
+  // "Nao encontramos uma fatura" (77 falhas falsas na rodada de 02/12/2026).
+  const clientes = (dados.clients || []).filter(c => c.accessType !== 'none').map(c => ({
     dashboardId: c.id,
     cpf: c.cpf,
     carteirinha: c.cardNumber,
@@ -288,6 +291,17 @@ function salvarParcial(arquivo, relatorio) {
   fs.writeFileSync(arquivo, JSON.stringify(enxuto));
 }
 
+const BARRADO_PELO_PORTAL = /muitas tentativas/i;
+const ESPERA_APOS_BLOQUEIO_MS = 20000;
+const ESPERA_REPASSADA_MS = 60000;
+const esperar = ms => new Promise(r => setTimeout(r, ms));
+
+function falhaPassageira(lista, targetId) {
+  const r = lista.find(x => x.targetId === targetId);
+  return !!r && !r.ok && (r.motivo === 'portal_instavel' || r.motivo === 'erro_ao_salvar'
+    || BARRADO_PELO_PORTAL.test(r.erro) || /indispon/i.test(r.erro));
+}
+
 async function sincronizarTudo(nomeArquivoEnv, opcoes = {}) {
   const { parte = null, semFinal = false, arquivoRelatorio = null } = opcoes;
   const env = carregarEnv(nomeArquivoEnv);
@@ -317,53 +331,51 @@ async function sincronizarTudo(nomeArquivoEnv, opcoes = {}) {
   console.log(`Carteira${parte ? ` (parte ${parte.numero}/${parte.total})` : ''}: ${empresas.length} empresas e ${clientes.length} clientes pra verificar hoje; pulados: ${JSON.stringify(relatorio.pulados)}`);
   salvarParcial(arquivoRelatorio, relatorio);
 
-  for (const empresa of empresas) {
+  const verificar = async (tipo, alvo) => {
+    const pj = tipo === 'PJ';
+    const lista = pj ? relatorio.empresas : relatorio.clientes;
+    const nome = pj ? alvo.codigo : alvo.cpf;
+    const targetType = pj ? 'company' : 'client';
+    const base = pj
+      ? { codigo: alvo.codigo, targetType, targetId: alvo.dashboardId }
+      : { cpf: alvo.cpf, targetType, targetId: alvo.dashboardId };
     salvarParcial(arquivoRelatorio, relatorio);
-    console.log(`[PJ] verificando ${empresa.codigo}...`);
-    const base = { codigo: empresa.codigo, targetType: 'company', targetId: empresa.dashboardId };
+    console.log(`[${tipo}] verificando ${nome}...`);
     try {
-      const resultado = await buscarFaturasEmpresa(empresa);
+      const resultado = pj ? await buscarFaturasEmpresa(alvo) : await buscarFaturasPF(alvo);
       if (!resultado.ok) {
-        console.log(`[PJ] ${empresa.codigo}: erro — ${resultado.erro}`);
-        registrar(relatorio.empresas, base, { erro: resultado.erro });
-        continue;
+        console.log(`[${tipo}] ${nome}: erro — ${resultado.erro}`);
+        registrar(lista, base, { erro: resultado.erro });
+        // "Muitas tentativas" = o portal esta barrando por excesso de acesso: respira antes do proximo
+        if (BARRADO_PELO_PORTAL.test(resultado.erro)) await esperar(ESPERA_APOS_BLOQUEIO_MS);
+        return;
       }
-      console.log(`[PJ] ${empresa.codigo}: ${resultado.faturas.length} fatura(s)`);
-      const envio = await enviarParaIngest({
-        env,
-        targetType: 'company',
-        targetId: empresa.dashboardId,
-        faturas: resultado.faturas,
-      });
-      registrar(relatorio.empresas, base, { faturas: resultado.faturas.length, envio });
+      console.log(`[${tipo}] ${nome}: ${resultado.faturas.length} fatura(s)`);
+      const envio = await enviarParaIngest({ env, targetType, targetId: alvo.dashboardId, faturas: resultado.faturas });
+      registrar(lista, base, { faturas: resultado.faturas.length, envio });
     } catch (e) {
-      console.log(`[PJ] ${empresa.codigo}: excecao — ${e.message}`);
-      registrar(relatorio.empresas, base, { erro: e.message });
+      console.log(`[${tipo}] ${nome}: excecao — ${e.message}`);
+      registrar(lista, base, { erro: e.message });
     }
-  }
+  };
 
-  for (const cliente of clientes) {
-    salvarParcial(arquivoRelatorio, relatorio);
-    console.log(`[PF] verificando ${cliente.cpf}...`);
-    const base = { cpf: cliente.cpf, targetType: 'client', targetId: cliente.dashboardId };
-    try {
-      const resultado = await buscarFaturasPF(cliente);
-      if (!resultado.ok) {
-        console.log(`[PF] ${cliente.cpf}: erro — ${resultado.erro}`);
-        registrar(relatorio.clientes, base, { erro: resultado.erro });
-        continue;
-      }
-      console.log(`[PF] ${cliente.cpf}: ${resultado.faturas.length} fatura(s)`);
-      const envio = await enviarParaIngest({
-        env,
-        targetType: 'client',
-        targetId: cliente.dashboardId,
-        faturas: resultado.faturas,
-      });
-      registrar(relatorio.clientes, base, { faturas: resultado.faturas.length, envio });
-    } catch (e) {
-      console.log(`[PF] ${cliente.cpf}: excecao — ${e.message}`);
-      registrar(relatorio.clientes, base, { erro: e.message });
+  for (const empresa of empresas) await verificar('PJ', empresa);
+  for (const cliente of clientes) await verificar('PF', cliente);
+
+  // Repassada: o que falhou por instabilidade (portal fora, "Muitas tentativas", gravacao
+  // que deu 500) ganha mais uma chance depois de uma pausa. Em 02/12/2026 as 3 carteiras
+  // rodando juntas fizeram o portal barrar dezenas de consultas e todas viraram falha.
+  const repassar = [
+    ...empresas.filter(e => falhaPassageira(relatorio.empresas, e.dashboardId)).map(e => ['PJ', e]),
+    ...clientes.filter(c => falhaPassageira(relatorio.clientes, c.dashboardId)).map(c => ['PF', c]),
+  ];
+  if (repassar.length) {
+    console.log(`\nRepassada: ${repassar.length} verificacao(oes) com falha passageira, tentando de novo em ${ESPERA_REPASSADA_MS / 1000}s...`);
+    await esperar(ESPERA_REPASSADA_MS);
+    for (const [tipo, alvo] of repassar) {
+      const lista = tipo === 'PJ' ? relatorio.empresas : relatorio.clientes;
+      lista.splice(lista.findIndex(r => r.targetId === alvo.dashboardId), 1);
+      await verificar(tipo, alvo);
     }
   }
 

@@ -22,12 +22,16 @@ function validaDigitoVerificadorCNPJ(cnpj) {
   return `${d1}${d2}` === d.slice(12);
 }
 
+// Desde 03/12/2026 o portal novo (minhasfaturas) pede captcha de imagem, que o robo nao
+// resolve. O portal antigo (codigo + senha) segue sem captcha, entao quem tem senha vai
+// por ele; o portal novo fica so pra empresa sem senha e pra capital (NotreDame, que
+// nao esta no portal antigo da Hapvida).
 async function buscarFaturasEmpresa(empresa) {
+  if (empresa.senha && !/^ndi-/.test(empresa.slug || '')) {
+    return buscarFaturasPJLegado(empresa);
+  }
   if (empresa.cnpj && validaDigitoVerificadorCNPJ(empresa.cnpj)) {
     return buscarFaturasPJ({ cnpj: empresa.cnpj, codigo: empresa.codigo, slug: empresa.slug });
-  }
-  if (empresa.senha) {
-    return buscarFaturasPJLegado(empresa);
   }
   return { ok: false, erro: empresa.cnpj ? 'cnpj_invalido_e_sem_senha_legado' : 'faltam_credenciais' };
 }

@@ -20,7 +20,7 @@ jobs:
     steps:
       - id: c
         env:
-          DIAS_PAUSADOS: "2026-12-16"
+          DIAS_PAUSADOS: ""
         run: |
           HOJE=$(TZ=America/Sao_Paulo date +%F)
           if [ "${{ github.event_name }}" = "schedule" ] && echo " $DIAS_PAUSADOS " | grep -q " $HOJE "; then

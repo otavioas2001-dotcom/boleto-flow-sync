@@ -10,8 +10,30 @@ on:
   workflow_dispatch: {}
 
 jobs:
+  # Pausa: dias (horario de Brasilia, separados por espaco) em que a rodada AGENDADA nao roda.
+  # Rodada manual (workflow_dispatch) roda sempre. Volta sozinho no dia seguinte.
+  pausa:
+    name: Conferir pausa do dia
+    runs-on: ubuntu-latest
+    outputs:
+      rodar: ${{ steps.c.outputs.rodar }}
+    steps:
+      - id: c
+        env:
+          DIAS_PAUSADOS: "2026-12-16"
+        run: |
+          HOJE=$(TZ=America/Sao_Paulo date +%F)
+          if [ "${{ github.event_name }}" = "schedule" ] && echo " $DIAS_PAUSADOS " | grep -q " $HOJE "; then
+            echo "Rodada pausada hoje ($HOJE)"
+            echo "rodar=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "rodar=true" >> "$GITHUB_OUTPUT"
+          fi
+
   sync-otavio:
     name: Sincronizar (Otávio / Boleto Flow)
+    needs: pausa
+    if: needs.pausa.outputs.rodar == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
@@ -47,6 +69,8 @@ jobs:
 
   sync-livy:
     name: Sincronizar (Livy Saúde)
+    needs: pausa
+    if: needs.pausa.outputs.rodar == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     outputs:
@@ -91,6 +115,8 @@ jobs:
   # com IP proprio). Lembretes e relatorio saem 1 vez so, no finalizar-joao.
   sync-joao:
     name: Sincronizar (João / parceiro) — parte ${{ matrix.parte }}/3
+    needs: pausa
+    if: needs.pausa.outputs.rodar == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 300
     strategy:
@@ -137,8 +163,8 @@ jobs:
 
   finalizar-joao:
     name: Fechar rodada do João (lembretes + relatório)
-    needs: sync-joao
-    if: always()
+    needs: [pausa, sync-joao]
+    if: always() && needs.pausa.outputs.rodar == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
